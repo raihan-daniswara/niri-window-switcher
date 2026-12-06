@@ -27,11 +27,11 @@ struct SwitcherState {
     desktop_index: HashMap<String, DesktopEntry>,
     workspaces: Vec<NiriWorkspace>,
     windows_by_id: HashMap<u64, NiriWindow>,
-    /// Visual order across workspaces (for Alt+Arrow navigation)
+    /// Visual order across workspaces: [ws1_w1, ws1_w2, ..., ws2_w1, ...]
     visual_win_ids: Vec<u64>,
-    /// MRU order (index 0 = current window, index 1 = previous window, etc.)
-    mru_win_ids: Vec<u64>,
-    /// Persistent focus history updated by Niri event-stream
+    /// Non-empty workspaces with their ordered window IDs (for jumping to first tab of next/prev workspace)
+    ws_win_groups: Vec<Vec<u64>>,
+    /// Persistent focus history updated by Niri event-stream (index 0 = current, index 1 = previous)
     mru_history: Vec<u64>,
     win_widgets: HashMap<u64, GtkBox>,
     selected_win_id: Option<u64>,
@@ -65,28 +65,35 @@ impl SwitcherState {
         }
     }
 
-    fn step_in_list(&mut self, list: &[u64], delta: isize) {
-        let len = list.len() as isize;
+    fn step_visual(&mut self, delta: isize) {
+        let len = self.visual_win_ids.len() as isize;
         if len == 0 {
             return;
         }
         let cur_idx = self
             .selected_win_id
-            .and_then(|id| list.iter().position(|&x| x == id))
+            .and_then(|id| self.visual_win_ids.iter().position(|&x| x == id))
             .unwrap_or(0) as isize;
         let next = (cur_idx + delta).rem_euclid(len) as usize;
-        self.selected_win_id = Some(list[next]);
+        self.selected_win_id = Some(self.visual_win_ids[next]);
         self.update_selection_visuals();
     }
 
-    fn step_mru(&mut self, delta: isize) {
-        let list = self.mru_win_ids.clone();
-        self.step_in_list(&list, delta);
-    }
-
-    fn step_visual(&mut self, delta: isize) {
-        let list = self.visual_win_ids.clone();
-        self.step_in_list(&list, delta);
+    /// Jump to the first tab of the next (+1) or previous (-1) non-empty workspace.
+    fn step_workspace(&mut self, delta: isize) {
+        let len = self.ws_win_groups.len() as isize;
+        if len == 0 {
+            return;
+        }
+        let cur_ws = self
+            .selected_win_id
+            .and_then(|id| self.ws_win_groups.iter().position(|g| g.contains(&id)))
+            .unwrap_or(0) as isize;
+        let next_ws = (cur_ws + delta).rem_euclid(len) as usize;
+        if let Some(&first_win) = self.ws_win_groups[next_ws].first() {
+            self.selected_win_id = Some(first_win);
+            self.update_selection_visuals();
+        }
     }
 
     fn activate_selected(&mut self) {
@@ -113,41 +120,40 @@ fn is_alt_held() -> bool {
         .unwrap_or(false)
 }
 
-fn build_mru_order(
+fn find_previous_window(
     visual_ids: &[u64],
     windows_by_id: &HashMap<u64, NiriWindow>,
     history: &[u64],
-) -> Vec<u64> {
-    let mut mru = Vec::with_capacity(visual_ids.len());
-
-    // 1. Currently focused window always goes first (index 0)
-    if let Some(&focused_id) = visual_ids
+) -> Option<u64> {
+    let focused_id = visual_ids
         .iter()
-        .find(|&&id| windows_by_id.get(&id).is_some_and(|w| w.is_focused))
-    {
-        mru.push(focused_id);
-    }
+        .copied()
+        .find(|id| windows_by_id.get(id).is_some_and(|w| w.is_focused));
 
-    // 2. Follow live MRU history recorded from Niri event-stream
+    // 1. Check live MRU history for the most recent window other than the focused one
     for &id in history {
-        if windows_by_id.contains_key(&id) && !mru.contains(&id) {
-            mru.push(id);
+        if Some(id) != focused_id && windows_by_id.contains_key(&id) {
+            return Some(id);
         }
     }
 
-    // 3. Remaining windows sorted by Niri's focus_timestamp descending, then visual order
-    let mut rest: Vec<u64> = visual_ids
+    // 2. Fallback to Niri's focus_timestamp (most recent other than focused)
+    let by_ts = visual_ids
         .iter()
         .copied()
-        .filter(|id| !mru.contains(id))
-        .collect();
-    rest.sort_by(|a, b| {
-        let ta = windows_by_id.get(a).and_then(|w| w.focus_timestamp);
-        let tb = windows_by_id.get(b).and_then(|w| w.focus_timestamp);
-        tb.cmp(&ta)
-    });
-    mru.extend(rest);
-    mru
+        .filter(|&id| Some(id) != focused_id)
+        .max_by_key(|id| windows_by_id.get(id).and_then(|w| w.focus_timestamp));
+    if by_ts.is_some() {
+        return by_ts;
+    }
+
+    // 3. Fallback to next visual window to the right
+    if let Some(fid) = focused_id {
+        if let Some(pos) = visual_ids.iter().position(|&id| id == fid) {
+            return Some(visual_ids[(pos + 1) % visual_ids.len()]);
+        }
+    }
+    visual_ids.first().copied()
 }
 
 fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
@@ -181,6 +187,7 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
         st.workspaces = workspaces.clone();
         st.windows_by_id = windows_by_id;
         st.visual_win_ids.clear();
+        st.ws_win_groups.clear();
         st.win_widgets.clear();
         (st.ws_grid.clone(), st.desktop_index.clone())
     };
@@ -190,11 +197,16 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
 
         {
             let mut st = state_rc.borrow_mut();
+            let mut group = Vec::with_capacity(ws_wins.len());
             for w in &ws_wins {
                 if w.is_focused {
                     st.record_focus(w.id);
                 }
                 st.visual_win_ids.push(w.id);
+                group.push(w.id);
+            }
+            if !group.is_empty() {
+                st.ws_win_groups.push(group);
             }
         }
 
@@ -205,15 +217,30 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
     }
 
     let mut st = state_rc.borrow_mut();
-    st.mru_win_ids = build_mru_order(&st.visual_win_ids, &st.windows_by_id, &st.mru_history);
-    let len = st.mru_win_ids.len() as isize;
-    if len > 0 {
-        let target_idx = initial_step.rem_euclid(len) as usize;
-        st.selected_win_id = Some(st.mru_win_ids[target_idx]);
-        st.update_selection_visuals();
-    } else {
+    let len = st.visual_win_ids.len() as isize;
+    if len == 0 {
         st.selected_win_id = None;
+        return;
     }
+
+    let focused_pos = st
+        .visual_win_ids
+        .iter()
+        .position(|id| st.windows_by_id.get(id).is_some_and(|w| w.is_focused))
+        .unwrap_or(0) as isize;
+
+    if initial_step == 1 {
+        // First Alt+Tab press: jump to the previous window (toggle back-and-forth)
+        st.selected_win_id =
+            find_previous_window(&st.visual_win_ids, &st.windows_by_id, &st.mru_history);
+    } else if initial_step == -1 {
+        // First Alt+Shift+Tab press: step left in visual order
+        let idx = (focused_pos - 1).rem_euclid(len) as usize;
+        st.selected_win_id = Some(st.visual_win_ids[idx]);
+    } else {
+        st.selected_win_id = Some(st.visual_win_ids[focused_pos as usize]);
+    }
+    st.update_selection_visuals();
 }
 
 fn schedule_refresh(state_rc: &Rc<RefCell<SwitcherState>>) {
@@ -290,13 +317,7 @@ fn build_workspace_card(
 
         for (i, w) in ws_wins.iter().enumerate() {
             let card = build_window_card(state_rc, w, ws, desktop_index);
-            win_grid.attach(
-                &card,
-                (i as i32) % MAX_WIN_COLS,
-                (i as i32) / MAX_WIN_COLS,
-                1,
-                1,
-            );
+            win_grid.attach(&card, (i as i32) % MAX_WIN_COLS, (i as i32) / MAX_WIN_COLS, 1, 1);
         }
         inner_scroll.set_child(Some(&win_grid));
     }
@@ -402,10 +423,7 @@ fn build_window_card(
     card.append(&img);
     card.append(&lbl);
 
-    state_rc
-        .borrow_mut()
-        .win_widgets
-        .insert(win_id, card.clone());
+    state_rc.borrow_mut().win_widgets.insert(win_id, card.clone());
 
     let click = GestureClick::new();
     let st_click = Rc::clone(state_rc);
@@ -423,9 +441,7 @@ fn build_window_card(
     let drag = DragSource::new();
     drag.set_actions(gdk::DragAction::MOVE);
     drag.connect_prepare(move |_, _, _| {
-        Some(gdk::ContentProvider::for_value(
-            &win_id.to_string().to_value(),
-        ))
+        Some(gdk::ContentProvider::for_value(&win_id.to_string().to_value()))
     });
     let drag_icon = icon.clone();
     let st_drag_begin = Rc::clone(state_rc);
@@ -525,8 +541,11 @@ fn handle_command(state_rc: &Rc<RefCell<SwitcherState>>, cmd: &str) {
         "hide" => state_rc.borrow_mut().hide(),
         "toggle" | "next" => {
             if is_visible {
-                state_rc.borrow_mut().step_mru(1);
+                // Subsequent Alt+Tab while open: move right in visual order
+                // (crossing into the next workspace starts from its first tab)
+                state_rc.borrow_mut().step_visual(1);
             } else {
+                // First Alt+Tab press: jump to previous window
                 refresh_ui(state_rc, 1);
                 let win = {
                     let mut st = state_rc.borrow_mut();
@@ -539,7 +558,7 @@ fn handle_command(state_rc: &Rc<RefCell<SwitcherState>>, cmd: &str) {
         }
         "prev" => {
             if is_visible {
-                state_rc.borrow_mut().step_mru(-1);
+                state_rc.borrow_mut().step_visual(-1);
             } else {
                 refresh_ui(state_rc, -1);
                 let win = {
@@ -629,7 +648,7 @@ pub fn run_daemon(sock_path: PathBuf) {
             workspaces: Vec::new(),
             windows_by_id: HashMap::new(),
             visual_win_ids: Vec::new(),
-            mru_win_ids: Vec::new(),
+            ws_win_groups: Vec::new(),
             mru_history: Vec::new(),
             win_widgets: HashMap::new(),
             selected_win_id: None,
@@ -651,7 +670,10 @@ pub fn run_daemon(sock_path: PathBuf) {
         });
         window.add_controller(backdrop_click);
 
-        // Keyboard controls: Alt+Tab (MRU), Alt+Arrows (visual), Enter
+        // Keyboard controls:
+        // - Tab / Right: move right in visual order (enters next workspace at its first tab)
+        // - Shift+Tab / Left: move left in visual order
+        // - Down / Up: jump to first tab of next / previous workspace
         let key_ctrl = EventControllerKey::new();
         let st_key = Rc::clone(&state_rc);
         key_ctrl.connect_key_pressed(move |_, keyval, _, mods| {
@@ -662,19 +684,27 @@ pub fn run_daemon(sock_path: PathBuf) {
                     glib::Propagation::Stop
                 }
                 gdk::Key::ISO_Left_Tab => {
-                    st_key.borrow_mut().step_mru(-1);
+                    st_key.borrow_mut().step_visual(-1);
                     glib::Propagation::Stop
                 }
                 gdk::Key::Tab => {
-                    st_key.borrow_mut().step_mru(if shift { -1 } else { 1 });
+                    st_key.borrow_mut().step_visual(if shift { -1 } else { 1 });
                     glib::Propagation::Stop
                 }
-                gdk::Key::Right | gdk::Key::Down => {
+                gdk::Key::Right => {
                     st_key.borrow_mut().step_visual(1);
                     glib::Propagation::Stop
                 }
-                gdk::Key::Left | gdk::Key::Up => {
+                gdk::Key::Left => {
                     st_key.borrow_mut().step_visual(-1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Down => {
+                    st_key.borrow_mut().step_workspace(1);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Up => {
+                    st_key.borrow_mut().step_workspace(-1);
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
