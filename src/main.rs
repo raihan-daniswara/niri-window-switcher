@@ -27,6 +27,10 @@ fn send_command(cmd: &str) -> bool {
 fn main() {
     let cmd = env::args().nth(1).unwrap_or_else(|| "toggle".to_string());
     if cmd == "daemon" {
+        // Avoid GTK4 Vulkan swapchain stalls (VK_ERROR_OUT_OF_DATE_KHR) on layer-shell surfaces
+        if env::var_os("GSK_RENDERER").is_none() {
+            env::set_var("GSK_RENDERER", "cairo");
+        }
         ui::run_daemon(sock_path());
         return;
     }
