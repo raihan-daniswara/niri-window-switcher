@@ -6,7 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -27,15 +27,30 @@ struct SwitcherState {
     desktop_index: HashMap<String, DesktopEntry>,
     workspaces: Vec<NiriWorkspace>,
     windows_by_id: HashMap<u64, NiriWindow>,
-    ordered_win_ids: Vec<u64>,
+    /// Visual order across workspaces (for Alt+Arrow navigation)
+    visual_win_ids: Vec<u64>,
+    /// MRU order (index 0 = current window, index 1 = previous window, etc.)
+    mru_win_ids: Vec<u64>,
+    /// Persistent focus history updated by Niri event-stream
+    mru_history: Vec<u64>,
     win_widgets: HashMap<u64, GtkBox>,
-    selected_idx: usize,
+    selected_win_id: Option<u64>,
     is_dragging: bool,
+    shown_at: Option<Instant>,
 }
 
 impl SwitcherState {
+    fn record_focus(&mut self, win_id: u64) {
+        self.mru_history.retain(|&id| id != win_id);
+        self.mru_history.insert(0, win_id);
+        if self.mru_history.len() > 64 {
+            self.mru_history.truncate(64);
+        }
+    }
+
     fn hide(&mut self) {
         self.is_dragging = false;
+        self.shown_at = None;
         self.window.set_visible(false);
     }
 
@@ -43,26 +58,41 @@ impl SwitcherState {
         for widget in self.win_widgets.values() {
             widget.remove_css_class("win-selected");
         }
-        if let Some(sel_id) = self.ordered_win_ids.get(self.selected_idx) {
-            if let Some(card) = self.win_widgets.get(sel_id) {
+        if let Some(sel_id) = self.selected_win_id {
+            if let Some(card) = self.win_widgets.get(&sel_id) {
                 card.add_css_class("win-selected");
             }
         }
     }
 
-    fn step_selection(&mut self, delta: isize) {
-        let len = self.ordered_win_ids.len() as isize;
+    fn step_in_list(&mut self, list: &[u64], delta: isize) {
+        let len = list.len() as isize;
         if len == 0 {
             return;
         }
-        let next = (self.selected_idx as isize + delta).rem_euclid(len) as usize;
-        self.selected_idx = next;
+        let cur_idx = self
+            .selected_win_id
+            .and_then(|id| list.iter().position(|&x| x == id))
+            .unwrap_or(0) as isize;
+        let next = (cur_idx + delta).rem_euclid(len) as usize;
+        self.selected_win_id = Some(list[next]);
         self.update_selection_visuals();
     }
 
+    fn step_mru(&mut self, delta: isize) {
+        let list = self.mru_win_ids.clone();
+        self.step_in_list(&list, delta);
+    }
+
+    fn step_visual(&mut self, delta: isize) {
+        let list = self.visual_win_ids.clone();
+        self.step_in_list(&list, delta);
+    }
+
     fn activate_selected(&mut self) {
-        if let Some(&win_id) = self.ordered_win_ids.get(self.selected_idx) {
+        if let Some(win_id) = self.selected_win_id {
             self.hide();
+            self.record_focus(win_id);
             let id_str = win_id.to_string();
             niri::action(&["focus-window", "--id", &id_str]);
         } else {
@@ -73,6 +103,51 @@ impl SwitcherState {
     fn find_workspace(&self, ws_id: u64) -> Option<NiriWorkspace> {
         self.workspaces.iter().find(|w| w.id == ws_id).cloned()
     }
+}
+
+fn is_alt_held() -> bool {
+    gdk::Display::default()
+        .and_then(|d| d.default_seat())
+        .and_then(|s| s.keyboard())
+        .map(|kb| kb.modifier_state().contains(gdk::ModifierType::ALT_MASK))
+        .unwrap_or(false)
+}
+
+fn build_mru_order(
+    visual_ids: &[u64],
+    windows_by_id: &HashMap<u64, NiriWindow>,
+    history: &[u64],
+) -> Vec<u64> {
+    let mut mru = Vec::with_capacity(visual_ids.len());
+
+    // 1. Currently focused window always goes first (index 0)
+    if let Some(&focused_id) = visual_ids
+        .iter()
+        .find(|&&id| windows_by_id.get(&id).is_some_and(|w| w.is_focused))
+    {
+        mru.push(focused_id);
+    }
+
+    // 2. Follow live MRU history recorded from Niri event-stream
+    for &id in history {
+        if windows_by_id.contains_key(&id) && !mru.contains(&id) {
+            mru.push(id);
+        }
+    }
+
+    // 3. Remaining windows sorted by Niri's focus_timestamp descending, then visual order
+    let mut rest: Vec<u64> = visual_ids
+        .iter()
+        .copied()
+        .filter(|id| !mru.contains(id))
+        .collect();
+    rest.sort_by(|a, b| {
+        let ta = windows_by_id.get(a).and_then(|w| w.focus_timestamp);
+        let tb = windows_by_id.get(b).and_then(|w| w.focus_timestamp);
+        tb.cmp(&ta)
+    });
+    mru.extend(rest);
+    mru
 }
 
 fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
@@ -105,12 +180,10 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
         }
         st.workspaces = workspaces.clone();
         st.windows_by_id = windows_by_id;
-        st.ordered_win_ids.clear();
+        st.visual_win_ids.clear();
         st.win_widgets.clear();
         (st.ws_grid.clone(), st.desktop_index.clone())
     };
-
-    let mut focused_pos: isize = 0;
 
     for (idx, ws) in workspaces.iter().enumerate() {
         let ws_wins = niri::sort_windows(grouped.remove(&ws.id).unwrap_or_default());
@@ -119,9 +192,9 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
             let mut st = state_rc.borrow_mut();
             for w in &ws_wins {
                 if w.is_focused {
-                    focused_pos = st.ordered_win_ids.len() as isize;
+                    st.record_focus(w.id);
                 }
-                st.ordered_win_ids.push(w.id);
+                st.visual_win_ids.push(w.id);
             }
         }
 
@@ -132,12 +205,14 @@ fn refresh_ui(state_rc: &Rc<RefCell<SwitcherState>>, initial_step: isize) {
     }
 
     let mut st = state_rc.borrow_mut();
-    let len = st.ordered_win_ids.len() as isize;
+    st.mru_win_ids = build_mru_order(&st.visual_win_ids, &st.windows_by_id, &st.mru_history);
+    let len = st.mru_win_ids.len() as isize;
     if len > 0 {
-        st.selected_idx = (focused_pos + initial_step).rem_euclid(len) as usize;
+        let target_idx = initial_step.rem_euclid(len) as usize;
+        st.selected_win_id = Some(st.mru_win_ids[target_idx]);
         st.update_selection_visuals();
     } else {
-        st.selected_idx = 0;
+        st.selected_win_id = None;
     }
 }
 
@@ -215,7 +290,13 @@ fn build_workspace_card(
 
         for (i, w) in ws_wins.iter().enumerate() {
             let card = build_window_card(state_rc, w, ws, desktop_index);
-            win_grid.attach(&card, (i as i32) % MAX_WIN_COLS, (i as i32) / MAX_WIN_COLS, 1, 1);
+            win_grid.attach(
+                &card,
+                (i as i32) % MAX_WIN_COLS,
+                (i as i32) / MAX_WIN_COLS,
+                1,
+                1,
+            );
         }
         inner_scroll.set_child(Some(&win_grid));
     }
@@ -321,12 +402,19 @@ fn build_window_card(
     card.append(&img);
     card.append(&lbl);
 
-    state_rc.borrow_mut().win_widgets.insert(win_id, card.clone());
+    state_rc
+        .borrow_mut()
+        .win_widgets
+        .insert(win_id, card.clone());
 
     let click = GestureClick::new();
     let st_click = Rc::clone(state_rc);
     click.connect_released(move |_, _, _, _| {
-        st_click.borrow_mut().hide();
+        {
+            let mut st = st_click.borrow_mut();
+            st.hide();
+            st.record_focus(win_id);
+        }
         let id_str = win_id.to_string();
         niri::action(&["focus-window", "--id", &id_str]);
     });
@@ -335,7 +423,9 @@ fn build_window_card(
     let drag = DragSource::new();
     drag.set_actions(gdk::DragAction::MOVE);
     drag.connect_prepare(move |_, _, _| {
-        Some(gdk::ContentProvider::for_value(&win_id.to_string().to_value()))
+        Some(gdk::ContentProvider::for_value(
+            &win_id.to_string().to_value(),
+        ))
     });
     let drag_icon = icon.clone();
     let st_drag_begin = Rc::clone(state_rc);
@@ -435,20 +525,28 @@ fn handle_command(state_rc: &Rc<RefCell<SwitcherState>>, cmd: &str) {
         "hide" => state_rc.borrow_mut().hide(),
         "toggle" | "next" => {
             if is_visible {
-                state_rc.borrow_mut().step_selection(1);
+                state_rc.borrow_mut().step_mru(1);
             } else {
                 refresh_ui(state_rc, 1);
-                let win = state_rc.borrow().window.clone();
+                let win = {
+                    let mut st = state_rc.borrow_mut();
+                    st.shown_at = Some(Instant::now());
+                    st.window.clone()
+                };
                 win.set_visible(true);
                 win.present();
             }
         }
         "prev" => {
             if is_visible {
-                state_rc.borrow_mut().step_selection(-1);
+                state_rc.borrow_mut().step_mru(-1);
             } else {
                 refresh_ui(state_rc, -1);
-                let win = state_rc.borrow().window.clone();
+                let win = {
+                    let mut st = state_rc.borrow_mut();
+                    st.shown_at = Some(Instant::now());
+                    st.window.clone()
+                };
                 win.set_visible(true);
                 win.present();
             }
@@ -530,10 +628,13 @@ pub fn run_daemon(sock_path: PathBuf) {
             desktop_index: icons::build_desktop_index(),
             workspaces: Vec::new(),
             windows_by_id: HashMap::new(),
-            ordered_win_ids: Vec::new(),
+            visual_win_ids: Vec::new(),
+            mru_win_ids: Vec::new(),
+            mru_history: Vec::new(),
             win_widgets: HashMap::new(),
-            selected_idx: 0,
+            selected_win_id: None,
             is_dragging: false,
+            shown_at: None,
         }));
 
         // Click outside panel closes the switcher
@@ -550,39 +651,30 @@ pub fn run_daemon(sock_path: PathBuf) {
         });
         window.add_controller(backdrop_click);
 
-        // Keyboard controls: Alt+Tab, Alt+Shift+Tab, Alt+Arrows, Enter
+        // Keyboard controls: Alt+Tab (MRU), Alt+Arrows (visual), Enter
         let key_ctrl = EventControllerKey::new();
         let st_key = Rc::clone(&state_rc);
         key_ctrl.connect_key_pressed(move |_, keyval, _, mods| {
             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
             match keyval {
                 gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
                     st_key.borrow_mut().activate_selected();
                     glib::Propagation::Stop
                 }
                 gdk::Key::ISO_Left_Tab => {
-                    st_key.borrow_mut().step_selection(-1);
+                    st_key.borrow_mut().step_mru(-1);
                     glib::Propagation::Stop
                 }
                 gdk::Key::Tab => {
-                    st_key.borrow_mut().step_selection(if shift { -1 } else { 1 });
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Right | gdk::Key::Down if alt => {
-                    st_key.borrow_mut().step_selection(1);
-                    glib::Propagation::Stop
-                }
-                gdk::Key::Left | gdk::Key::Up if alt => {
-                    st_key.borrow_mut().step_selection(-1);
+                    st_key.borrow_mut().step_mru(if shift { -1 } else { 1 });
                     glib::Propagation::Stop
                 }
                 gdk::Key::Right | gdk::Key::Down => {
-                    st_key.borrow_mut().step_selection(1);
+                    st_key.borrow_mut().step_visual(1);
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left | gdk::Key::Up => {
-                    st_key.borrow_mut().step_selection(-1);
+                    st_key.borrow_mut().step_visual(-1);
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
@@ -599,6 +691,41 @@ pub fn run_daemon(sock_path: PathBuf) {
             }
         });
         window.add_controller(key_ctrl);
+
+        // Watchdog: if Alt was released before GTK received focus (quick Alt+Tab tap),
+        // automatically focus the selected window and close the switcher.
+        let st_watch = Rc::clone(&state_rc);
+        glib::timeout_add_local(Duration::from_millis(50), move || {
+            let should_close = {
+                let st = st_watch.borrow();
+                if st.window.is_visible() && !st.is_dragging {
+                    if let Some(shown) = st.shown_at {
+                        shown.elapsed() >= Duration::from_millis(120) && !is_alt_held()
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_close {
+                st_watch.borrow_mut().activate_selected();
+            }
+            glib::ControlFlow::Continue
+        });
+
+        // Live Niri event-stream listener for MRU focus history
+        let (focus_tx, focus_rx) = async_channel::unbounded::<u64>();
+        niri::spawn_focus_watcher(focus_tx);
+        let st_focus = Rc::clone(&state_rc);
+        glib::spawn_future_local(async move {
+            while let Ok(win_id) = focus_rx.recv().await {
+                let mut st = st_focus.borrow_mut();
+                if !st.window.is_visible() {
+                    st.record_focus(win_id);
+                }
+            }
+        });
 
         window.set_visible(false);
         let _hold = app.hold();
