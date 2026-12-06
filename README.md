@@ -25,7 +25,7 @@ binds {
 2. Add the repository to your `/etc/nixos/flake.nix` inputs:
 
 ```nix
-niri-window-switcher.url = "github:YOUR_USERNAME/niri-window-switcher";
+niri-window-switcher.url = "github:raihan-daniswara/niri-window-switcher";
 ```
 
 3. Import `inputs.niri-window-switcher.homeManagerModules.default` in your Home Manager config and rebuild.
